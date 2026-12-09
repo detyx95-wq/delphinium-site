@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://app.vectary.com 'sha256-rnyJntpQqAnvIy9kFXHmmd1wLPOaqCkncgdBhcupE+c='; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; frame-src https://app.vectary.com; connect-src 'self' https://app.vectary.com; base-uri 'none'; form-action 'none'; object-src 'none'; manifest-src 'self'; upgrade-insecure-requests">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://app.vectary.com 'sha256-oRlqaD+v082cA01pV/9QaaAlipAZZgUNQC8de57d2GI='; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; frame-src https://app.vectary.com; connect-src 'self' https://app.vectary.com; base-uri 'none'; form-action 'none'; object-src 'none'; manifest-src 'self'; upgrade-insecure-requests">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="color-scheme" content="light">
 <meta name="description" content="Configurez en 3D la bague, le bracelet ou le collier Spire : métal, pierre et motif rendus en temps réel. Démonstration du studio Delphinium Interactive, Paris.">
@@ -507,6 +507,18 @@ const JEWELS = {
   collier:  { name:'Collier',  type:'EMPTY_OBJECT'  }
 };
 
+/* Recalage (garde-fou). Une animation Studio enregistre la position de son
+   objet : si le bijou a été déplacé dans Studio APRÈS la création de
+   l'animation, la remise à zéro de l'animation le renvoie à l'ancienne
+   position, hors du champ de la caméra, et le viewer paraît vide.
+   Au démarrage, la page relève la position de repos de l'enfant `child` du
+   groupe racine (celle enregistrée dans Studio ; à défaut, le point visé
+   par la caméra de la pièce), cale l'animation sur son début, puis déplace
+   le GROUPE pour ramener le bijou sur ce repère. Rien n'est enregistré dans
+   Studio. `tolerance` : part de la distance caméra -> point visé au-delà de
+   laquelle une position est jugée hors champ. */
+const ANCHORS = { bague:{ child:'Mesh', tolerance:.25 } };
+
 /* Animations Studio : jouées UNIQUEMENT quand le socle de la pièce
    affichée est visible. ⚠ « Colllier » s'écrit avec trois « l » dans la
    scène. Boucle ou lecture unique : réglage de l'animation dans Studio. */
@@ -876,6 +888,7 @@ async function syncAnimation(){
     for(const k of ORDER) if(k!==now) await api.stopAnimation(ANIMS[k]);
     await api.stopAnimation(ANIMS[now]);
     await api.setAnimationPlayhead(ANIMS[now], 0);
+    await reanchor(now);                               // l'animation peut avoir renvoyé le bijou à une ancienne position
     if(!play || token!==animToken) return;
     await api.playAnimation(ANIMS[now]);
   }catch(e){ console.error('[Spire] animation', ANIMS[now], e); }
@@ -956,6 +969,56 @@ function viewFor(product, objs){
   }
   if(!(d>0)) d = 1000;
   return { position:{...p}, target:{ x:p.x+fwd.x*d, y:p.y+fwd.y*d, z:p.z+fwd.z*d }, upVector:up };
+}
+// rotation d'Euler XYZ (degrés) appliquée à un vecteur : même convention que eulerXYZBasis
+function rotateXYZ(rot, v){
+  const r=Math.PI/180, a=rot.x*r, b=rot.y*r, g=rot.z*r;
+  const x1 = v.x*Math.cos(g) - v.y*Math.sin(g), y1 = v.x*Math.sin(g) + v.y*Math.cos(g);
+  const x2 = x1*Math.cos(b) + v.z*Math.sin(b),  z2 = -x1*Math.sin(b) + v.z*Math.cos(b);
+  return { x:x2, y:y1*Math.cos(a) - z2*Math.sin(a), z:y1*Math.sin(a) + z2*Math.cos(a) };
+}
+const gapOf = (a, b) => Math.hypot(a.x-b.x, a.y-b.y, a.z-b.z);
+// position monde de l'enfant `child` du groupe racine d'une pièce (null si introuvable)
+function anchorOf(k, objs){
+  const g = objs.find(o=>o.name===JEWELS[k].name && o.type===JEWELS[k].type);
+  const c = g?.children?.find(o=>o.name===ANCHORS[k].child);
+  if(!g?.position || !g.rotation || !c?.position) return null;
+  const s = g.scale || { x:1, y:1, z:1 };
+  const off = rotateXYZ(g.rotation, { x:c.position.x*s.x, y:c.position.y*s.y, z:c.position.z*s.z });
+  return { group:g, at:{ x:g.position.x+off.x, y:g.position.y+off.y, z:g.position.z+off.z } };
+}
+const AIMS = {};                                   // pièce -> { at: repère monde, slack: écart toléré }
+function setAims(restObjs){
+  for(const [k, def] of Object.entries(ANCHORS)){
+    const v = camViews[k], rest = anchorOf(k, restObjs)?.at;
+    if(!v) continue;
+    const far = gapOf(v.position, v.target)*def.tolerance;
+    AIMS[k] = rest && gapOf(rest, v.target) <= far ? { at:rest, slack:1 } : { at:v.target, slack:far };
+  }
+}
+async function reanchor(k){
+  const aim = AIMS[k];
+  if(!aim) return;
+  try{
+    for(let attempt=0; attempt<3; attempt++){
+      const now = anchorOf(k, await api.getObjects());
+      if(!now) return;
+      const d = { x:aim.at.x-now.at.x, y:aim.at.y-now.at.y, z:aim.at.z-now.at.z }, gap = Math.hypot(d.x, d.y, d.z);
+      if(!(gap > aim.slack)) return;                            // bijou à sa place : on n'y touche pas
+      const p = now.group.position;
+      await api.setPosition(now.group.id, { x:p.x+d.x, y:p.y+d.y, z:p.z+d.z });
+      if(!attempt) console.warn(`[Spire] ${JEWELS[k].name} déplacée par son animation (écart ${Math.round(gap)}) : replacée devant sa caméra. À corriger dans Studio.`);
+      await wait(80);
+    }
+  }catch(e){ console.error('[Spire] recalage', k, e); }
+}
+// démarrage : chaque animation d'une pièce ancrée est calée sur son début, puis le bijou est recalé
+async function reanchorAll(){
+  for(const k of Object.keys(AIMS)){
+    try{ await api.stopAnimation(ANIMS[k]); await api.setAnimationPlayhead(ANIMS[k], 0); await wait(150); }
+    catch(e){ console.error('[Spire] animation', ANIMS[k], e); }
+    await reanchor(k);
+  }
 }
 const near = (p, v) => !!p && !!v && Math.hypot(p.x-v.position.x, p.y-v.position.y, p.z-v.position.z) < 1;
 async function atCamera(v){
@@ -1064,11 +1127,13 @@ async function boot(){
     for(const m of materials) ORIG[m.name] = clone(m);
     await bakeThinFilm(materials); mark('thin-film (cuisson)');
     for(const k of ORDER) camViews[k] = viewFor(k, objs);
+    setAims(objs);                                     // repères de recalage, lus avant toute animation
     ready = true;
     if(DEBUG){ try{ const p=(await api.getViewState()).position, c=camViews[S.product].position; timings.ecartVueAuDepart = Math.round(Math.hypot(p.x-c.x,p.y-c.y,p.z-c.z)); }catch(e){} }
     await goToCamera(S.product, true); mark('caméra');
     await syncScene(false); mark('matériaux');
     await applyVisibility(); mark('visibilité');
+    await reanchorAll(); mark('recalage');
     $('veilError').hidden = true; $('loader').hidden = false;   // au cas où le délai maximal aurait déjà affiché l'erreur
     document.body.classList.remove('loading'); mark('page affichée');
     syncAnimation();                                   // coupe les animations lancées par Studio au chargement
